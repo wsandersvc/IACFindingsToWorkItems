@@ -1,51 +1,130 @@
 parameters:
-  json_file: ''
-  issue_type: ''
-  organization: ''
-  project_name: ''
-  Ticket_Title_Prefix: 'Veracode IAC - '
-  Azure_Base_Directory: 'https://dev.azure.com'
-  Excluded_States: 'Closed,Removed,Done'
-  Overview_Name: 'Overview'
-  CVSS_Score_Name: 'CVSS Score'
-  CVE_Name: 'CVE'
-  Severity_Name: 'Severity'
-  Rule_ID_Name: 'Rule ID'
-  File_Name: 'File'
-  Lines_Name: 'Lines'
-  Code_Name: 'Affected Code'
-  References_Name: 'References'
-  Title_Misconfiguration_Name: 'Misconfiguration'
-  Title_Secret_Name: 'Secret'
-  Title_Vulnerability_Name: 'Vulnerability'
-  Finding_Name: 'Finding'
-  Check_Type_Name: 'Check Type'
-  Provider_Name: 'Provider'
-  Service_Name: 'Service'
-  Resource_Name: 'Resource'
-  Resolution_Name: 'Resolution'
-  Secret_Type_Name: 'Secret Type'
-  Category_Name: 'Category'
-  Match_Name: 'Match'
-  Recommended_Action_Name: 'Recommended Action'
-  Recommended_Action_Text: 'Treat this credential as compromised: revoke or rotate it, remove it from source control, and load it from a secret store instead. Removing the line alone does not remove it from git history.'
-  Vulnerability_ID_Name: 'Vulnerability ID'
-  CVSS_Vector_Name: 'CVSS Vector'
-  CWE_Name: 'CWE'
-  EPSS_Name: 'EPSS'
-  Package_Name: 'Package'
-  Installed_Version_Name: 'Installed Version'
-  Ecosystem_Name: 'Ecosystem'
-  Location_Name: 'Location'
-  Affected_Versions_Name: 'Affected Versions'
-  Fix_Status_Name: 'Fix Status'
-  Fixed_Versions_Name: 'Fixed Versions'
+- name: json_file
+  type: string
+- name: issue_type
+  type: string
+- name: organization
+  type: string
+- name: project_name
+  type: string
+- name: Ticket_Title_Prefix
+  type: string
+  default: 'Veracode IAC - '
+- name: Azure_Base_Directory
+  type: string
+  default: 'https://dev.azure.com'
+- name: Excluded_States
+  type: string
+  default: 'Closed,Removed,Done'
+- name: Overview_Name
+  type: string
+  default: 'Overview'
+- name: CVSS_Score_Name
+  type: string
+  default: 'CVSS Score'
+- name: CVE_Name
+  type: string
+  default: 'CVE'
+- name: Severity_Name
+  type: string
+  default: 'Severity'
+- name: Rule_ID_Name
+  type: string
+  default: 'Rule ID'
+- name: File_Name
+  type: string
+  default: 'File'
+- name: Lines_Name
+  type: string
+  default: 'Lines'
+- name: Code_Name
+  type: string
+  default: 'Affected Code'
+- name: References_Name
+  type: string
+  default: 'References'
+- name: Title_Misconfiguration_Name
+  type: string
+  default: 'Misconfiguration'
+- name: Title_Secret_Name
+  type: string
+  default: 'Secret'
+- name: Title_Vulnerability_Name
+  type: string
+  default: 'Vulnerability'
+- name: Finding_Name
+  type: string
+  default: 'Finding'
+- name: Check_Type_Name
+  type: string
+  default: 'Check Type'
+- name: Provider_Name
+  type: string
+  default: 'Provider'
+- name: Service_Name
+  type: string
+  default: 'Service'
+- name: Resource_Name
+  type: string
+  default: 'Resource'
+- name: Resolution_Name
+  type: string
+  default: 'Resolution'
+- name: Secret_Type_Name
+  type: string
+  default: 'Secret Type'
+- name: Category_Name
+  type: string
+  default: 'Category'
+- name: Match_Name
+  type: string
+  default: 'Match'
+- name: Recommended_Action_Name
+  type: string
+  default: 'Recommended Action'
+- name: Recommended_Action_Text
+  type: string
+  default: 'Treat this credential as compromised: revoke or rotate it, remove it from source control, and load it from a secret store instead. Removing the line alone does not remove it from git history.'
+- name: Vulnerability_ID_Name
+  type: string
+  default: 'Vulnerability ID'
+- name: CVSS_Vector_Name
+  type: string
+  default: 'CVSS Vector'
+- name: CWE_Name
+  type: string
+  default: 'CWE'
+- name: EPSS_Name
+  type: string
+  default: 'EPSS'
+- name: Package_Name
+  type: string
+  default: 'Package'
+- name: Installed_Version_Name
+  type: string
+  default: 'Installed Version'
+- name: Ecosystem_Name
+  type: string
+  default: 'Ecosystem'
+- name: Location_Name
+  type: string
+  default: 'Location'
+- name: Affected_Versions_Name
+  type: string
+  default: 'Affected Versions'
+- name: Fix_Status_Name
+  type: string
+  default: 'Fix Status'
+- name: Fixed_Versions_Name
+  type: string
+  default: 'Fixed Versions'
 
 steps:
 - task: Bash@3
   name: WriteHelpers
   displayName: Write helper functions
   continueOnError: true
+  condition: succeededOrFailed()
   env:
     IAC_ORGANIZATION: ${{ parameters.organization }}
     IAC_PROJECT: ${{ parameters.project_name }}
@@ -55,6 +134,19 @@ steps:
   inputs:
     targetType: inline
     script: |
+      # A value that is empty (or only blanks) would give a work item URL with no project, organization or type.
+      iac_bad=0
+      for iac_pair in organization:IAC_ORGANIZATION project_name:IAC_PROJECT issue_type:IAC_ISSUE_TYPE; do
+        iac_var=${iac_pair#*:}
+        case "${!iac_var}" in
+          *[![:space:]]*) ;;
+          *)
+            printf '##vso[task.logissue type=error]The %s parameter is empty, so no work items can be created. Pass a value for %s.\n' "${iac_pair%%:*}" "${iac_pair%%:*}"
+            iac_bad=1
+            ;;
+        esac
+      done
+      [ "$iac_bad" = 0 ] || exit 1
       mkdir -p "$AGENT_TEMPDIRECTORY"
       # The parameter values arrive through env, never through this script text, and are written
       # shell-quoted (%q) so that no value can run as code when the helper file is sourced.
@@ -97,6 +189,15 @@ steps:
           echo "Missing AZURE_API_CREDENTIALS environment variable. AZURE_API_CREDENTIALS must be set to import IAC results into Work Items."
           exit 2
         fi
+      }
+
+      # iac_title_prefix PREFIX: PREFIX without trailing whitespace, then exactly one space (nothing when PREFIX is blank).
+      # Azure DevOps may trim the trailing space of a parameter value, so the prefix is normalised here.
+      iac_title_prefix() {
+        local p=$1
+        p=${p%"${p##*[![:space:]]}"}
+        [ -z "$p" ] || p="$p "
+        printf '%s' "$p"
       }
 
       # stdin -> stdout, escapes & < > " '
@@ -154,6 +255,8 @@ steps:
       # set, else the Retry-After header (at most 60), else 2.
       _iac_post() {
         local retries=0 delay
+        IAC_LAST_URL=$1
+        IAC_LAST_TYPE=$2
         while :; do
           : > "$IAC_RESPONSE_FILE"
           : > "$IAC_HEADERS_FILE"
@@ -195,7 +298,7 @@ steps:
         count=${count//$'\r'/}   # jq on Windows ends its lines with CR LF
         case "$count" in
           ''|*[!0-9]*)
-            _iac_warn "Could not check for an existing work item (HTTP $IAC_STATUS), so none was created for title: $title"
+            _iac_warn "Could not check for an existing work item (HTTP $IAC_STATUS), so none was created for title: $title$(_iac_request_detail)"
             IAC_FAILED=$((IAC_FAILED + 1))
             return 1
             ;;
@@ -221,9 +324,17 @@ steps:
             ;;
         esac
         detail=$(jq -r '.message // empty' "$IAC_RESPONSE_FILE" 2>/dev/null | tr -d '\r' | head -c 300)
-        _iac_warn "Failed to create work item (HTTP $IAC_STATUS${detail:+: $detail}) for title: $title"
+        _iac_warn "Failed to create work item (HTTP $IAC_STATUS${detail:+: $detail}) for title: $title$(_iac_request_detail)"
         IAC_FAILED=$((IAC_FAILED + 1))
         return 1
+      }
+
+      # _iac_request_detail: one line naming the last request and the start of the reply, for a failure warning.
+      # The reply is cut to 300 characters, kept on one line, and cannot start a log command.
+      _iac_request_detail() {
+        local reply
+        reply=$(head -c 300 "$IAC_RESPONSE_FILE" 2>/dev/null | tr '\r\n\t' '   ' | sed 's/##vso\[/##vso [/g')
+        printf ' [POST %s; Content-Type: %s; reply: %s]' "$IAC_LAST_URL" "$IAC_LAST_TYPE" "$reply"
       }
 
       # Prints the totals and exits 1 if any work item failed.
@@ -271,6 +382,13 @@ steps:
 
       # iac_require_scan FILE KIND: exits 1 with a warning unless FILE is JSON whose top level is an object.
       iac_require_scan() {
+        case "$1" in
+          *[![:space:]]*) ;;
+          *)
+            printf '##vso[task.logissue type=error]The json_file parameter is empty, so no %s tickets were created.\n' "$2"
+            exit 1
+            ;;
+        esac
         if ! jq empty "$1"; then
           _iac_warn "Cannot read the scan file $1 as JSON, so no $2 tickets were created."
           exit 1
@@ -333,6 +451,7 @@ steps:
   name: CreateConfigTickets
   displayName: Create misconfiguration tickets
   continueOnError: true
+  condition: succeededOrFailed()
   env:
     API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
     IAC_JSON_FILE: '${{ parameters.json_file }}'
@@ -379,7 +498,7 @@ steps:
       ${{ parameters.References_Name }}
       IAC_PARAMETERS_EOF
 
-      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+      LABELS=$(jq -nc --arg prefix "$(iac_title_prefix "$IAC_TITLE_PREFIX")" --arg titleName "$TITLE_NAME" \
         --arg severity "$L_SEVERITY" --arg ruleId "$L_RULE_ID" --arg finding "$L_FINDING" \
         --arg checkType "$L_CHECK_TYPE" --arg file "$L_FILE" --arg lines "$L_LINES" \
         --arg provider "$L_PROVIDER" --arg service "$L_SERVICE" --arg resource "$L_RESOURCE" \
@@ -431,6 +550,7 @@ steps:
   name: CreateSecretTickets
   displayName: Create secret tickets
   continueOnError: true
+  condition: succeededOrFailed()
   env:
     API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
     IAC_JSON_FILE: '${{ parameters.json_file }}'
@@ -470,7 +590,7 @@ steps:
       ${{ parameters.Code_Name }}
       IAC_PARAMETERS_EOF
 
-      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+      LABELS=$(jq -nc --arg prefix "$(iac_title_prefix "$IAC_TITLE_PREFIX")" --arg titleName "$TITLE_NAME" \
         --arg severity "$L_SEVERITY" --arg secretType "$L_SECRET_TYPE" --arg category "$L_CATEGORY" \
         --arg ruleId "$L_RULE_ID" --arg file "$L_FILE" --arg lines "$L_LINES" --arg match "$L_MATCH" \
         --arg action "$L_ACTION" --arg actionText "$L_ACTION_TEXT" --arg code "$L_CODE" '$ARGS.named')
@@ -509,6 +629,7 @@ steps:
   name: CreateVulnerabilityTickets
   displayName: Create vulnerability tickets
   continueOnError: true
+  condition: succeededOrFailed()
   env:
     API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
     IAC_JSON_FILE: '${{ parameters.json_file }}'
@@ -560,7 +681,7 @@ steps:
       ${{ parameters.References_Name }}
       IAC_PARAMETERS_EOF
 
-      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+      LABELS=$(jq -nc --arg prefix "$(iac_title_prefix "$IAC_TITLE_PREFIX")" --arg titleName "$TITLE_NAME" \
         --arg severity "$L_SEVERITY" --arg vulnId "$L_VULN_ID" --arg cve "$L_CVE" \
         --arg cvssScore "$L_CVSS_SCORE" --arg cvssVector "$L_CVSS_VECTOR" --arg cwe "$L_CWE" \
         --arg epss "$L_EPSS" --arg package "$L_PACKAGE" --arg installed "$L_INSTALLED" \
