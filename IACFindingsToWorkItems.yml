@@ -1,0 +1,642 @@
+parameters:
+  json_file: ''
+  issue_type: ''
+  organization: ''
+  project_name: ''
+  Ticket_Title_Prefix: 'Veracode IAC - '
+  Azure_Base_Directory: 'https://dev.azure.com'
+  Excluded_States: 'Closed,Removed,Done'
+  Overview_Name: 'Overview'
+  CVSS_Score_Name: 'CVSS Score'
+  CVE_Name: 'CVE'
+  Severity_Name: 'Severity'
+  Rule_ID_Name: 'Rule ID'
+  File_Name: 'File'
+  Lines_Name: 'Lines'
+  Code_Name: 'Affected Code'
+  References_Name: 'References'
+  Title_Misconfiguration_Name: 'Misconfiguration'
+  Title_Secret_Name: 'Secret'
+  Title_Vulnerability_Name: 'Vulnerability'
+  Finding_Name: 'Finding'
+  Check_Type_Name: 'Check Type'
+  Provider_Name: 'Provider'
+  Service_Name: 'Service'
+  Resource_Name: 'Resource'
+  Resolution_Name: 'Resolution'
+  Secret_Type_Name: 'Secret Type'
+  Category_Name: 'Category'
+  Match_Name: 'Match'
+  Recommended_Action_Name: 'Recommended Action'
+  Recommended_Action_Text: 'Treat this credential as compromised: revoke or rotate it, remove it from source control, and load it from a secret store instead. Removing the line alone does not remove it from git history.'
+  Vulnerability_ID_Name: 'Vulnerability ID'
+  CVSS_Vector_Name: 'CVSS Vector'
+  CWE_Name: 'CWE'
+  EPSS_Name: 'EPSS'
+  Package_Name: 'Package'
+  Installed_Version_Name: 'Installed Version'
+  Ecosystem_Name: 'Ecosystem'
+  Location_Name: 'Location'
+  Affected_Versions_Name: 'Affected Versions'
+  Fix_Status_Name: 'Fix Status'
+  Fixed_Versions_Name: 'Fixed Versions'
+
+steps:
+- task: Bash@3
+  name: WriteHelpers
+  displayName: Write helper functions
+  continueOnError: true
+  env:
+    IAC_ORGANIZATION: ${{ parameters.organization }}
+    IAC_PROJECT: ${{ parameters.project_name }}
+    IAC_ISSUE_TYPE: ${{ parameters.issue_type }}
+    IAC_BASE_DIRECTORY: ${{ parameters.Azure_Base_Directory }}
+    IAC_EXCLUDED_STATES: ${{ parameters.Excluded_States }}
+  inputs:
+    targetType: inline
+    script: |
+      mkdir -p "$AGENT_TEMPDIRECTORY"
+      # The parameter values arrive through env, never through this script text, and are written
+      # shell-quoted (%q) so that no value can run as code when the helper file is sourced.
+      {
+        printf 'IAC_ORGANIZATION=%q\n' "$IAC_ORGANIZATION"
+        printf 'IAC_PROJECT=%q\n' "$IAC_PROJECT"
+        printf 'IAC_ISSUE_TYPE=%q\n' "$IAC_ISSUE_TYPE"
+        printf 'IAC_BASE_DIRECTORY=%q\n' "$IAC_BASE_DIRECTORY"
+        printf 'IAC_EXCLUDED_STATES=%q\n' "$IAC_EXCLUDED_STATES"
+      } > "$AGENT_TEMPDIRECTORY/iac-helpers.sh"
+      cat >> "$AGENT_TEMPDIRECTORY/iac-helpers.sh" <<'IAC_HELPERS_EOF'
+      # Shared helpers for the IAC work item steps. Source this file; do not run it.
+      # Written by the WriteHelpers step. The IAC_ORGANIZATION ... IAC_EXCLUDED_STATES assignments above come from the template parameters.
+
+      # The literal text Azure DevOps leaves in place when the AZURE_API_CREDENTIALS variable is not defined.
+      IAC_UNSET_CREDENTIALS='$''(AZURE_API_CREDENTIALS)'
+
+      # _iac_uri VALUE: prints VALUE percent-encoded for use as one URL path segment.
+      _iac_uri() {
+        jq -rn --arg v "$1" '$v | @uri' | tr -d '\r'
+      }
+
+      # Organization, project and issue type are encoded once, here (a project name may hold spaces, "/" or "&").
+      # The "$" in front of the work item type is part of the Azure DevOps URL and stays literal.
+      IAC_WIQL_URL="$IAC_BASE_DIRECTORY/$(_iac_uri "$IAC_ORGANIZATION")/$(_iac_uri "$IAC_PROJECT")/_apis/wit/wiql?api-version=6.1-preview.2"
+      IAC_CREATE_URL="$IAC_BASE_DIRECTORY/$(_iac_uri "$IAC_ORGANIZATION")/$(_iac_uri "$IAC_PROJECT")/_apis/wit/workitems/"'$'"$(_iac_uri "$IAC_ISSUE_TYPE")?api-version=6.0"
+
+      IAC_TMP="${AGENT_TEMPDIRECTORY:-${TMPDIR:-/tmp}}"
+      IAC_BODY_FILE="$IAC_TMP/iac-request-body.json"
+      IAC_RESPONSE_FILE="$IAC_TMP/iac-response.json"
+      IAC_HEADERS_FILE="$IAC_TMP/iac-response-headers.txt"
+
+      IAC_CREATED=0
+      IAC_DUPLICATES=0
+      IAC_FAILED=0
+      IAC_STATUS=""
+
+      iac_check_credentials() {
+        if [ -z "${API_CREDENTIALS:-}" ] || [ "$API_CREDENTIALS" = "$IAC_UNSET_CREDENTIALS" ]; then
+          echo "Missing AZURE_API_CREDENTIALS environment variable. AZURE_API_CREDENTIALS must be set to import IAC results into Work Items."
+          exit 2
+        fi
+      }
+
+      # stdin -> stdout, escapes & < > " '
+      iac_html_escape() {
+        sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&#39;/g"
+      }
+
+      # iac_title_hash MESSAGE STARTLINE: first 6 hex characters of the SHA-1 of "MESSAGE|STARTLINE".
+      # Fails (with a warning on stderr, nothing on stdout) when openssl is missing or does not give a hash.
+      iac_title_hash() {
+        local hash
+        hash=$(printf '%s|%s' "$1" "${2:-}" | openssl dgst -sha1 2>/dev/null | awk '{print $NF}' | cut -c1-6 | tr -d '\r')
+        case "$hash" in
+          [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) printf '%s\n' "$hash" ;;
+          *)
+            _iac_warn "Could not compute the title hash: openssl is missing or did not return a SHA-1 hash." >&2
+            return 1
+            ;;
+        esac
+      }
+
+      # iac_require_openssl: ends the step with exit code 1 unless openssl is available (the config titles need it).
+      iac_require_openssl() {
+        if ! command -v openssl > /dev/null 2>&1; then
+          printf '##vso[task.logissue type=error]%s\n' "openssl was not found on the PATH. It is needed for the title hash of misconfiguration tickets, so none were created."
+          exit 1
+        fi
+      }
+
+      # iac_make_title BODY [SUFFIX [JOINER]]: prints BODY, JOINER (a space unless given) and SUFFIX, cutting only
+      # BODY so the result is at most 255 characters. A cut BODY loses any whitespace it ends in.
+      iac_make_title() {
+        jq -nr --arg body "$1" --arg suffix "${2:-}" --arg joiner "${3- }" '
+          (if $suffix == "" then "" else $joiner + $suffix end) as $tail
+          | ([255 - ($tail | length), 0] | max) as $room
+          | ($body | if length > $room then .[0:$room] | sub("\\s+$"; "") else . end) + $tail' | tr -d '\r'
+      }
+
+      # Prints a scan-derived message on one line, so it cannot start a new log command.
+      _iac_one_line() {
+        printf '%s' "$1" | tr '\r\n' '  '
+      }
+
+      _iac_warn() {
+        printf '##vso[task.logissue type=warning]%s\n' "$(_iac_one_line "$1")"
+      }
+
+      # Prints scan-derived text; an embedded line that starts with ##vso[ must not run as a log command.
+      _iac_say() {
+        printf '%s\n' "$1" | sed 's/##vso\[/##vso [/g'
+      }
+
+      # _iac_post URL CONTENT_TYPE BODY_FILE: POSTs the file, sets IAC_STATUS, leaves the response in
+      # $IAC_RESPONSE_FILE. An HTTP 429 is retried up to 3 times, waiting IAC_RETRY_DELAY seconds if that is
+      # set, else the Retry-After header (at most 60), else 2.
+      _iac_post() {
+        local retries=0 delay
+        while :; do
+          : > "$IAC_RESPONSE_FILE"
+          : > "$IAC_HEADERS_FILE"
+          IAC_STATUS=$(curl -sS --connect-timeout 30 --max-time 120 -o "$IAC_RESPONSE_FILE" -D "$IAC_HEADERS_FILE" -w '%{http_code}' \
+            -X POST -H "Content-Type: $2" -u "anything:$API_CREDENTIALS" --data-binary "@$3" "$1") || IAC_STATUS=000
+          if [ "$IAC_STATUS" = "429" ] && [ "$retries" -lt 3 ]; then
+            retries=$((retries + 1))
+            delay=${IAC_RETRY_DELAY:-}
+            if [ -z "$delay" ]; then
+              delay=$(tr -d '\r' < "$IAC_HEADERS_FILE" | awk 'tolower($1) == "retry-after:" { print $2; exit }')
+              case "$delay" in ''|*[!0-9]*) delay=2 ;; esac
+              [ "$delay" -le 60 ] || delay=60
+            fi
+            sleep "$delay"
+            continue
+          fi
+          return 0
+        done
+      }
+
+      # iac_create_work_item TITLE DESCRIPTION_HTML TAGS
+      # Returns 0 when the work item was created or already exists, 1 when it failed (or when it could not be
+      # confirmed that no duplicate exists, in which case nothing is created).
+      iac_create_work_item() {
+        local title=$1 description=$2 tags=$3 count detail
+
+        # \u0027 is a single quote; the jq program sits in a bash single-quoted string.
+        jq -nc --arg title "$title" --arg type "$IAC_ISSUE_TYPE" --arg states "$IAC_EXCLUDED_STATES" '
+          def q: gsub("\u0027"; "\u0027\u0027");
+          {query: ("Select [System.Id] From WorkItems Where [System.WorkItemType] = \u0027" + ($type | q)
+            + "\u0027 And [System.TeamProject] = @project And [System.Title] = \u0027" + ($title | q) + "\u0027"
+            + ($states | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
+               | map(" And [System.State] <> \u0027" + q + "\u0027") | join("")))}' > "$IAC_BODY_FILE"
+        _iac_post "$IAC_WIQL_URL" "application/json" "$IAC_BODY_FILE"
+        count=invalid
+        case "$IAC_STATUS" in
+          2??) count=$(jq -r 'if (.workItems | type) == "array" then (.workItems | length) else "invalid" end' "$IAC_RESPONSE_FILE" 2>/dev/null) ;;
+        esac
+        count=${count//$'\r'/}   # jq on Windows ends its lines with CR LF
+        case "$count" in
+          ''|*[!0-9]*)
+            _iac_warn "Could not check for an existing work item (HTTP $IAC_STATUS), so none was created for title: $title"
+            IAC_FAILED=$((IAC_FAILED + 1))
+            return 1
+            ;;
+        esac
+        if [ "$count" -gt 0 ]; then
+          _iac_say "Duplicate work item found for title $title"
+          IAC_DUPLICATES=$((IAC_DUPLICATES + 1))
+          return 0
+        fi
+
+        printf '%s' "$description" | jq -Rsc --arg title "$title" --arg tags "$tags" '[
+          {op: "add", path: "/fields/System.Title", value: $title},
+          {op: "add", path: "/fields/System.Description", value: .},
+          {op: "add", path: "/fields/System.Tags", value: $tags}]' > "$IAC_BODY_FILE"
+        _iac_post "$IAC_CREATE_URL" "application/json-patch+json" "$IAC_BODY_FILE"
+        case "$IAC_STATUS" in
+          2??)
+            echo "Ticket created:"
+            _iac_say "Title: $title"
+            _iac_say "Description: $description"
+            IAC_CREATED=$((IAC_CREATED + 1))
+            return 0
+            ;;
+        esac
+        detail=$(jq -r '.message // empty' "$IAC_RESPONSE_FILE" 2>/dev/null | tr -d '\r' | head -c 300)
+        _iac_warn "Failed to create work item (HTTP $IAC_STATUS${detail:+: $detail}) for title: $title"
+        IAC_FAILED=$((IAC_FAILED + 1))
+        return 1
+      }
+
+      # Prints the totals and exits 1 if any work item failed.
+      iac_finish() {
+        echo "Created: $IAC_CREATED, duplicates: $IAC_DUPLICATES, failed: $IAC_FAILED"
+        rm -f "$IAC_BODY_FILE" "$IAC_RESPONSE_FILE" "$IAC_HEADERS_FILE"
+        if [ "$IAC_FAILED" -gt 0 ]; then exit 1; fi
+        exit 0
+      }
+
+      # jq definitions shared by the ticket builders. Use as: jq "$IAC_JQ_SHARED <program>".
+      #   esc, oneline          HTML-escape a value / collapse whitespace to single spaces (null becomes "")
+      #   badge, sev_row($l)    severity badge; list row holding the badge (empty when there is no severity)
+      #   link($url; $text)     escaped link when $url is http(s), else the escaped text
+      #   row($l; $html), section($l; $html)   list row / heading plus body; both are "" when $html is ""
+      #   line_range($s; $e)    "15" or "15&ndash;17"; "" when there is no start line
+      #   code_table            input: array of {Number, Content, IsCause}; output: HTML table ("" when empty)
+      IFS= read -r -d '' IAC_JQ_SHARED <<'IAC_JQ_SHARED_EOF' || true
+      def esc: (. // "") | tostring | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")
+        | gsub("\""; "&quot;") | gsub("'"; "&#39;");
+      def oneline: (. // "") | tostring | gsub("\\s+"; " ") | gsub("^ | $"; "");
+      def badge:
+        (. // "" | tostring) as $s
+        | ({CRITICAL: "#750b1c", HIGH: "#d13438", MEDIUM: "#ca5010"}[$s | ascii_upcase] // "#605e5c") as $bg
+        | "<span style=\"color:#fff;background:" + $bg + ";padding:1px 6px;border-radius:3px;font-size:12px\">" + ($s | esc) + "</span>";
+      def link($url; $text):
+        if ($url | type) == "string" and ($url | test("^https?://"; "i"))
+        then "<a href=\"" + ($url | esc) + "\">" + ($text | esc) + "</a>"
+        else ($text | esc) end;
+      def row($label; $html): if $html == "" then "" else "<li><b>" + ($label | esc) + ":</b> " + $html + "</li>\n" end;
+      def sev_row($label): row($label; if (. // "") == "" then "" else badge end);
+      def section($label; $html): if $html == "" then "" else "<h4>" + ($label | esc) + "</h4>\n" + $html end;
+      def line_range($start; $end):
+        if $start == null then ""
+        elif $end == null or $end == $start then ($start | esc)
+        else ($start | esc) + "&ndash;" + ($end | esc) end;
+      def code_table:
+        if type != "array" or length == 0 then ""
+        else "<table style=\"border-collapse:collapse;font-family:Consolas,monospace;font-size:12px;width:100%\">\n"
+          + (map("<tr><td style=\"border:1px solid #c8c6c4;padding:1px 6px;color:#605e5c;text-align:right;width:40px\">" + (.Number | esc)
+              + "</td><td style=\"border:1px solid #c8c6c4;padding:1px 6px;" + (if .IsCause then "background:#fde7e9;" else "" end)
+              + "white-space:pre\">" + (if (.Content // "") == "" then " " else (.Content | esc) end) + "</td></tr>\n") | join(""))
+          + "</table>\n" end;
+      IAC_JQ_SHARED_EOF
+
+      # iac_require_scan FILE KIND: exits 1 with a warning unless FILE is JSON whose top level is an object.
+      iac_require_scan() {
+        if ! jq empty "$1"; then
+          _iac_warn "Cannot read the scan file $1 as JSON, so no $2 tickets were created."
+          exit 1
+        fi
+        if ! jq -e 'type == "object"' "$1" > /dev/null; then
+          _iac_warn "The scan file $1 is not a JSON object, so no $2 tickets were created."
+          exit 1
+        fi
+      }
+
+      # iac_create_findings FILE SECTION KIND PROGRAM LABELS_JSON TITLE_MODE
+      # Creates one work item for every element of FILE's SECTION array (a missing, null or non-array section
+      # has none). SECTION is a key of the top-level object or a dot-separated path of keys, e.g.
+      # "vulnerabilities.matches". PROGRAM is a jq program (run after $IAC_JQ_SHARED, with the labels as $L)
+      # that reads one finding and prints nothing when the finding is unusable, else one record: title body, message, start
+      # line, tags and description HTML, joined by the ASCII record separator (U+001E, removed from every field
+      # by the program). TITLE_MODE "hash" appends " [<hash of message|start>]" to the title body, "line" appends
+      # ":<start>" (nothing without a start line); anything else adds nothing. The suffix survives the cut. An unusable finding is warned about and counted as failed. Findings are read
+      # through fd 3 so that the counters survive; the function ends the step on an unreadable scan file.
+      iac_create_findings() {
+        local file=$1 section=$2 kind=$3 program=$4 labels=$5 title_mode=$6
+        local rs=$'\036' finding record rest title_body message start tags description suffix joiner title
+        iac_require_scan "$file" "$kind"
+        labels=${labels//$'\r'/}
+        while IFS= read -r -u 3 finding; do
+          if ! record=$(printf '%s' "$finding" | jq -r --argjson L "$labels" "$IAC_JQ_SHARED $program"); then
+            _iac_warn "Skipped a $kind entry that could not be read."
+            IAC_FAILED=$((IAC_FAILED + 1))
+            continue
+          fi
+          record=${record//$'\r'/}   # jq on Windows ends its lines with CR LF; the scan's own CRs are dropped too
+          if [ -z "$record" ]; then
+            _iac_warn "Skipped a $kind entry that has no identifying fields."
+            IAC_FAILED=$((IAC_FAILED + 1))
+            continue
+          fi
+          title_body=${record%%"$rs"*}; rest=${record#*"$rs"}
+          message=${rest%%"$rs"*}; rest=${rest#*"$rs"}
+          start=${rest%%"$rs"*}; rest=${rest#*"$rs"}
+          tags=${rest%%"$rs"*}; description=${rest#*"$rs"}
+          suffix=""
+          joiner=" "
+          if [ "$title_mode" = hash ]; then
+            if ! suffix=$(iac_title_hash "$message" "$start"); then
+              IAC_FAILED=$((IAC_FAILED + 1))
+              continue
+            fi
+            suffix="[$suffix]"
+          elif [ "$title_mode" = line ] && [ -n "$start" ]; then
+            suffix=":$start"
+            joiner=""
+          fi
+          title=$(iac_make_title "$title_body" "$suffix" "$joiner")
+          iac_create_work_item "$title" "$description" "$tags"
+        done 3< <(jq -c --arg section "$section" '(try getpath($section | split(".")) catch null) // [] | if type == "array" then .[] else empty end' "$file" | tr -d '\r')
+      }
+      IAC_HELPERS_EOF
+
+- task: Bash@3
+  name: CreateConfigTickets
+  displayName: Create misconfiguration tickets
+  continueOnError: true
+  env:
+    API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
+    IAC_JSON_FILE: '${{ parameters.json_file }}'
+    IAC_TITLE_PREFIX: '${{ parameters.Ticket_Title_Prefix }}'
+  inputs:
+    targetType: inline
+    script: |
+      . "$AGENT_TEMPDIRECTORY/iac-helpers.sh" || { echo "Cannot load $AGENT_TEMPDIRECTORY/iac-helpers.sh (did the WriteHelpers step fail?)"; exit 1; }
+      iac_check_credentials
+      iac_require_openssl
+
+      # Display labels (author-supplied text), the only parameter values expanded into this script. The scan path
+      # and the title prefix arrive through env (IAC_JSON_FILE, IAC_TITLE_PREFIX), not through the script text.
+      # One value per line, read in this order; the quoted heredoc keeps any character in a value harmless.
+      {
+        IFS= read -r TITLE_NAME
+        IFS= read -r L_SEVERITY
+        IFS= read -r L_RULE_ID
+        IFS= read -r L_FINDING
+        IFS= read -r L_CHECK_TYPE
+        IFS= read -r L_FILE
+        IFS= read -r L_LINES
+        IFS= read -r L_PROVIDER
+        IFS= read -r L_SERVICE
+        IFS= read -r L_RESOURCE
+        IFS= read -r L_OVERVIEW
+        IFS= read -r L_RESOLUTION
+        IFS= read -r L_CODE
+        IFS= read -r L_REFERENCES
+      } <<'IAC_PARAMETERS_EOF'
+      ${{ parameters.Title_Misconfiguration_Name }}
+      ${{ parameters.Severity_Name }}
+      ${{ parameters.Rule_ID_Name }}
+      ${{ parameters.Finding_Name }}
+      ${{ parameters.Check_Type_Name }}
+      ${{ parameters.File_Name }}
+      ${{ parameters.Lines_Name }}
+      ${{ parameters.Provider_Name }}
+      ${{ parameters.Service_Name }}
+      ${{ parameters.Resource_Name }}
+      ${{ parameters.Overview_Name }}
+      ${{ parameters.Resolution_Name }}
+      ${{ parameters.Code_Name }}
+      ${{ parameters.References_Name }}
+      IAC_PARAMETERS_EOF
+
+      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+        --arg severity "$L_SEVERITY" --arg ruleId "$L_RULE_ID" --arg finding "$L_FINDING" \
+        --arg checkType "$L_CHECK_TYPE" --arg file "$L_FILE" --arg lines "$L_LINES" \
+        --arg provider "$L_PROVIDER" --arg service "$L_SERVICE" --arg resource "$L_RESOURCE" \
+        --arg overview "$L_OVERVIEW" --arg resolution "$L_RESOLUTION" --arg code "$L_CODE" \
+        --arg references "$L_REFERENCES" '$ARGS.named')
+
+      # Prints one record per config (the record format is described at iac_create_findings), nothing for an
+      # entry that is not an object or has no ID. Description is trusted rule HTML for the Overview only;
+      # every other scan string is escaped.
+      IFS= read -r -d '' JQ_CONFIG <<'IAC_JQ_CONFIG_EOF' || true
+      select(type == "object" and (.ID | oneline) != "")
+      | . as $f
+      | ($f.CauseMetadata // {}) as $m
+      | ($m.StartLine) as $start
+      | ($m.EndLine) as $end
+      | ($m.Resource | oneline) as $res
+      | line_range($start; $end) as $lines
+      | ($f.References // [] | map(select(type == "string" and . != "") | "<li>" + link(.; .) + "</li>\n") | join("")) as $refs
+      | ($f.Description // "" | tostring | [splits("(\\r?\\n){2,}")] | map(gsub("^\\s+|\\s+$"; "") | select(. != "") | "<p>" + . + "</p>\n") | join("")) as $overview
+      | ($f.Resolution // "" | oneline) as $resolution
+      | ($m.Code.Lines // [] | code_table) as $code
+      | [ ($L.prefix + $L.titleName + " - " + ([($f.ID | oneline), ($f.Target | oneline), $res] | map(select(. != "")) | join(" - "))),
+          ($f.Message // "" | tostring),
+          ($start // "" | tostring),
+          ("Veracode-IAC; misconfiguration; severity:" + ($f.Severity // "unknown" | tostring | ascii_downcase)),
+          ("<ul>\n"
+            + ($f.Severity | sev_row($L.severity))
+            + row($L.ruleId; link($f.PrimaryURL; $f.ID))
+            + row($L.finding; $f.Message | esc)
+            + row($L.checkType; $f.Type | esc)
+            + row($L.file; $f.Target | esc)
+            + row($L.lines; $lines)
+            + row($L.provider; $m.Provider | esc)
+            + row($L.service; $m.Service | esc)
+            + row($L.resource; $m.Resource | esc)
+            + "</ul>\n"
+            + section($L.overview; $overview)
+            + section($L.resolution; if $resolution == "" then "" else "<p>" + ($resolution | esc) + "</p>\n" end)
+            + section($L.code; if $code == "" then "" else $code + "<p style=\"font-size:12px;color:#605e5c\">Highlighted lines are the lines the scanner flagged.</p>\n" end)
+            + section($L.references; if $refs == "" then "" else "<ul>\n" + $refs + "</ul>\n" end))
+        ]
+      | map(gsub("\u001e"; "")) | join("\u001e")
+      IAC_JQ_CONFIG_EOF
+
+      iac_create_findings "$IAC_JSON_FILE" configs misconfiguration "$JQ_CONFIG" "$LABELS" hash
+      iac_finish
+
+- task: Bash@3
+  name: CreateSecretTickets
+  displayName: Create secret tickets
+  continueOnError: true
+  env:
+    API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
+    IAC_JSON_FILE: '${{ parameters.json_file }}'
+    IAC_TITLE_PREFIX: '${{ parameters.Ticket_Title_Prefix }}'
+  inputs:
+    targetType: inline
+    script: |
+      . "$AGENT_TEMPDIRECTORY/iac-helpers.sh" || { echo "Cannot load $AGENT_TEMPDIRECTORY/iac-helpers.sh (did the WriteHelpers step fail?)"; exit 1; }
+      iac_check_credentials
+
+      # Display labels (author-supplied text), the only parameter values expanded into this script. The scan path
+      # and the title prefix arrive through env (IAC_JSON_FILE, IAC_TITLE_PREFIX), not through the script text.
+      # One value per line, read in this order; the quoted heredoc keeps any character in a value harmless.
+      {
+        IFS= read -r TITLE_NAME
+        IFS= read -r L_SEVERITY
+        IFS= read -r L_SECRET_TYPE
+        IFS= read -r L_CATEGORY
+        IFS= read -r L_RULE_ID
+        IFS= read -r L_FILE
+        IFS= read -r L_LINES
+        IFS= read -r L_MATCH
+        IFS= read -r L_ACTION
+        IFS= read -r L_ACTION_TEXT
+        IFS= read -r L_CODE
+      } <<'IAC_PARAMETERS_EOF'
+      ${{ parameters.Title_Secret_Name }}
+      ${{ parameters.Severity_Name }}
+      ${{ parameters.Secret_Type_Name }}
+      ${{ parameters.Category_Name }}
+      ${{ parameters.Rule_ID_Name }}
+      ${{ parameters.File_Name }}
+      ${{ parameters.Lines_Name }}
+      ${{ parameters.Match_Name }}
+      ${{ parameters.Recommended_Action_Name }}
+      ${{ parameters.Recommended_Action_Text }}
+      ${{ parameters.Code_Name }}
+      IAC_PARAMETERS_EOF
+
+      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+        --arg severity "$L_SEVERITY" --arg secretType "$L_SECRET_TYPE" --arg category "$L_CATEGORY" \
+        --arg ruleId "$L_RULE_ID" --arg file "$L_FILE" --arg lines "$L_LINES" --arg match "$L_MATCH" \
+        --arg action "$L_ACTION" --arg actionText "$L_ACTION_TEXT" --arg code "$L_CODE" '$ARGS.named')
+
+      # Prints one record per secret (the record format is described at iac_create_findings), nothing for an
+      # entry that is not an object or has no Title. The scan output is already masked and is only escaped,
+      # never unmasked; the Highlighted field (ANSI codes) is not used.
+      IFS= read -r -d '' JQ_SECRET <<'IAC_JQ_SECRET_EOF' || true
+      select(type == "object" and (.Title | oneline) != "")
+      | . as $f
+      | ($f.StartLine) as $start
+      | ($f.Code.Lines // [] | code_table) as $code
+      | [ ($L.prefix + $L.titleName + " - " + ([($f.Title | oneline), ($f.Target | oneline)] | map(select(. != "")) | join(" - "))),
+          "",
+          ($start // "" | tostring),
+          ("Veracode-IAC; secret; severity:" + ($f.Severity // "unknown" | tostring | ascii_downcase)),
+          ("<ul>\n"
+            + ($f.Severity | sev_row($L.severity))
+            + row($L.secretType; $f.Title | esc)
+            + row($L.category; $f.Category | esc)
+            + row($L.ruleId; $f.RuleID | esc)
+            + row($L.file; $f.Target | esc)
+            + row($L.lines; line_range($start; $f.EndLine))
+            + row($L.match; if ($f.Match // "") == "" then "" else "<code>" + ($f.Match | esc) + "</code>" end)
+            + "</ul>\n"
+            + section($L.action; if $L.actionText == "" then "" else "<p>" + ($L.actionText | esc) + "</p>\n" end)
+            + section($L.code; if $code == "" then "" else $code + "<p style=\"font-size:12px;color:#605e5c\">Secret values are masked by the scanner; the ticket never contains the real value.</p>\n" end))
+        ]
+      | map(gsub("\u001e"; "")) | join("\u001e")
+      IAC_JQ_SECRET_EOF
+
+      iac_create_findings "$IAC_JSON_FILE" secrets secret "$JQ_SECRET" "$LABELS" line
+      iac_finish
+
+- task: Bash@3
+  name: CreateVulnerabilityTickets
+  displayName: Create vulnerability tickets
+  continueOnError: true
+  env:
+    API_CREDENTIALS: $(AZURE_API_CREDENTIALS)
+    IAC_JSON_FILE: '${{ parameters.json_file }}'
+    IAC_TITLE_PREFIX: '${{ parameters.Ticket_Title_Prefix }}'
+  inputs:
+    targetType: inline
+    script: |
+      . "$AGENT_TEMPDIRECTORY/iac-helpers.sh" || { echo "Cannot load $AGENT_TEMPDIRECTORY/iac-helpers.sh (did the WriteHelpers step fail?)"; exit 1; }
+      iac_check_credentials
+
+      # Display labels (author-supplied text), the only parameter values expanded into this script. The scan path
+      # and the title prefix arrive through env (IAC_JSON_FILE, IAC_TITLE_PREFIX), not through the script text.
+      # One value per line, read in this order; the quoted heredoc keeps any character in a value harmless.
+      {
+        IFS= read -r TITLE_NAME
+        IFS= read -r L_SEVERITY
+        IFS= read -r L_VULN_ID
+        IFS= read -r L_CVE
+        IFS= read -r L_CVSS_SCORE
+        IFS= read -r L_CVSS_VECTOR
+        IFS= read -r L_CWE
+        IFS= read -r L_EPSS
+        IFS= read -r L_PACKAGE
+        IFS= read -r L_INSTALLED
+        IFS= read -r L_ECOSYSTEM
+        IFS= read -r L_LOCATION
+        IFS= read -r L_AFFECTED
+        IFS= read -r L_FIX_STATUS
+        IFS= read -r L_FIXED
+        IFS= read -r L_OVERVIEW
+        IFS= read -r L_REFERENCES
+      } <<'IAC_PARAMETERS_EOF'
+      ${{ parameters.Title_Vulnerability_Name }}
+      ${{ parameters.Severity_Name }}
+      ${{ parameters.Vulnerability_ID_Name }}
+      ${{ parameters.CVE_Name }}
+      ${{ parameters.CVSS_Score_Name }}
+      ${{ parameters.CVSS_Vector_Name }}
+      ${{ parameters.CWE_Name }}
+      ${{ parameters.EPSS_Name }}
+      ${{ parameters.Package_Name }}
+      ${{ parameters.Installed_Version_Name }}
+      ${{ parameters.Ecosystem_Name }}
+      ${{ parameters.Location_Name }}
+      ${{ parameters.Affected_Versions_Name }}
+      ${{ parameters.Fix_Status_Name }}
+      ${{ parameters.Fixed_Versions_Name }}
+      ${{ parameters.Overview_Name }}
+      ${{ parameters.References_Name }}
+      IAC_PARAMETERS_EOF
+
+      LABELS=$(jq -nc --arg prefix "$IAC_TITLE_PREFIX" --arg titleName "$TITLE_NAME" \
+        --arg severity "$L_SEVERITY" --arg vulnId "$L_VULN_ID" --arg cve "$L_CVE" \
+        --arg cvssScore "$L_CVSS_SCORE" --arg cvssVector "$L_CVSS_VECTOR" --arg cwe "$L_CWE" \
+        --arg epss "$L_EPSS" --arg package "$L_PACKAGE" --arg installed "$L_INSTALLED" \
+        --arg ecosystem "$L_ECOSYSTEM" --arg location "$L_LOCATION" --arg affected "$L_AFFECTED" \
+        --arg fixStatus "$L_FIX_STATUS" --arg fixed "$L_FIXED" --arg overview "$L_OVERVIEW" \
+        --arg references "$L_REFERENCES" '$ARGS.named')
+
+      # Prints one record per match (the record format is described at iac_create_findings), nothing for an
+      # entry that is not an object or has no vulnerability.id. Every scan string is escaped; urls are links
+      # only when they are http(s). No lookups: the ticket shows only what the scan holds. Rows with nothing to
+      # show are left out, except CVE (none), CVSS Score and EPSS (n/a) and Fixed Versions (none).
+      IFS= read -r -d '' JQ_VULNERABILITY <<'IAC_JQ_VULNERABILITY_EOF' || true
+      def obj: if type == "object" then . else {} end;
+      def distinct: reduce .[] as $x ([]; if any(.[]; . == $x) then . else . + [$x] end);
+      def tenths: (. * 10 | round) as $t | "\($t / 10 | floor).\($t % 10)";
+      def hundredths: (. * 100 | round) as $t | "\($t / 100 | floor).\($t % 100 | tostring | if length < 2 then "0" + . else . end)";
+      select(type == "object" and (.vulnerability | obj | .id | oneline) != "")
+      | . as $f
+      | ($f.vulnerability | obj) as $v
+      | ($f.artifact | obj) as $a
+      | ($v.id | oneline) as $id
+      | ($a.name | oneline) as $name
+      | ($a.version | oneline) as $version
+      | (if $name == "" then "" elif $version == "" then $name else $name + "@" + $version end) as $pkg
+      | ([$a.locations[]? | objects | .path | strings | select(. != "")] | .[0] // "" | oneline) as $path
+      | ([$f.relatedVulnerabilities[]? | objects | .id | strings | select(startswith("CVE-"))] | .[0]) as $relatedCve
+      | ([$v.cwes[]? | objects | .cve | strings | select(startswith("CVE-"))] | .[0]) as $cweCve
+      | ($relatedCve // $cweCve // (if ($id | startswith("CVE-")) then $id else null end)) as $cve
+      | ([$v.cvss[]? | objects | select((.metrics | obj | .baseScore | type) == "number")]) as $cvss
+      | ([$cvss[] | select(.type == "Primary")]) as $primary
+      | ((if ($primary | length) > 0 then $primary else $cvss end) | max_by(.metrics.baseScore)) as $best
+      | (if $best == null then "n/a"
+         else ($best.metrics.baseScore | tenths) + (($best.version | oneline) as $ver | if $ver == "" then "" else " (CVSS " + $ver + ")" end) end) as $score
+      | (if $best == null then "" else $best.vector | oneline end) as $vector
+      | ([$v.cwes[]? | objects | .cwe | strings | select(. != "")] | distinct | join(", ")) as $cwe
+      | ([$v.epss[]? | objects | select((.epss | type) == "number")] | .[0]) as $e
+      | (if $e == null then "n/a"
+         else ($e.epss * 100 | hundredths) + "%"
+           + (if ($e.percentile | type) == "number" then " (percentile " + ($e.percentile * 100 | round | tostring) + ")" else "" end) end) as $epss
+      | ([$f.matchDetails[0:1][]? | objects | .found | objects | .versionConstraint | strings] | .[0] // "" | oneline
+         | sub("\\s*\\([A-Za-z0-9_-]+\\)$"; "")) as $affected
+      | ($v.fix | obj) as $fix
+      | ($fix.state | oneline) as $state
+      | ([$fix.versions[]? | strings | select(. != "")] | join(", ")) as $fixed
+      | ($v.description // "" | tostring | [splits("(\\r?\\n){2,}")] | map(gsub("^\\s+|\\s+$"; "") | select(. != "") | "<p>" + esc + "</p>\n") | join("")) as $overview
+      | ([$v.urls[]? | strings | select(. != "")]) as $urls
+      | ($urls[0:5] | map("<li>" + link(.; .) + "</li>\n") | join("")) as $shown
+      | (if $shown == "" then ""
+         else "<ul>\n" + $shown
+           + (if ($urls | length) > 5 then "<li style=\"color:#605e5c\">&hellip; " + (($urls | length) - 5 | tostring) + " more (first 5 shown)</li>\n" else "" end)
+           + "</ul>\n" end) as $refs
+      | [ ($L.prefix + $L.titleName + " - " + ([$id, $pkg, ($path | sub("^/+"; ""))] | map(select(. != "")) | join(" - "))),
+          "",
+          "",
+          ("Veracode-IAC; vulnerability; severity:" + ($v.severity | oneline | if . == "" then "unknown" else ascii_downcase end)),
+          ("<ul>\n"
+            + ($v.severity | sev_row($L.severity))
+            + row($L.vulnId; link($v.dataSource; $id))
+            + row($L.cve; if $cve == null then "none" else link("https://nvd.nist.gov/vuln/detail/" + ($cve | @uri); $cve) end)
+            + row($L.cvssScore; $score | esc)
+            + row($L.cvssVector; $vector | esc)
+            + row($L.cwe; $cwe | esc)
+            + row($L.epss; $epss | esc)
+            + row($L.package; $name | esc)
+            + row($L.installed; $version | esc)
+            + row($L.ecosystem; $a.type | oneline | esc)
+            + row($L.location; $path | esc)
+            + row($L.affected; $affected | esc)
+            + row($L.fixStatus; $state | esc)
+            + row($L.fixed; if $fixed == "" then "none" else $fixed | esc end)
+            + "</ul>\n"
+            + section($L.overview; $overview)
+            + section($L.references; $refs))
+        ]
+      | map(gsub("\u001e"; "")) | join("\u001e")
+      IAC_JQ_VULNERABILITY_EOF
+
+      iac_create_findings "$IAC_JSON_FILE" vulnerabilities.matches vulnerability "$JQ_VULNERABILITY" "$LABELS" plain
+      iac_finish
