@@ -19,6 +19,7 @@ The template reads the JSON output of a Veracode CLI IaC scan and creates Work I
 
 ## Parameters:
 ### Mandatory:
+These four parameters have no default, so Azure DevOps refuses to queue a pipeline that leaves one out, and it also refuses a parameter name the template does not declare (for example `project:` instead of `project_name:`). The `WriteHelpers` step also stops with an error, before any request is sent, if `organization`, `project_name` or `issue_type` is empty or blank, and each finding step stops the same way if `json_file` is.
 - json_file: path of the JSON output file of the IaC scan (relative paths are relative to the step's working directory, by default the repository checkout)
 - issue_type: the type of Work Item to be created
 - organization: the name of your Azure DevOps organization (used to create the URL to call the api; special characters such as spaces are percent-encoded)
@@ -28,7 +29,7 @@ The template reads the JSON output of a Veracode CLI IaC scan and creates Work I
 All optional parameters are text. The `*_Name` parameters only replace the label displayed inside the created tickets (and the type word in the title for the `Title_*_Name` ones); the defaults are shown in quotes.
 
 General:
-- Ticket_Title_Prefix: a prefix added to the title of all Work Items created - defaults to 'Veracode IAC - '
+- Ticket_Title_Prefix: a prefix added to the title of all Work Items created - defaults to 'Veracode IAC - '. Trailing spaces are removed and exactly one space is put after the prefix (nothing for an empty or blank prefix), so `Veracode IAC -` and `Veracode IAC - ` give the same titles even when the pipeline trims the trailing space
 - Azure_Base_Directory: defines the Azure DevOps server URL (include the full url up to the path). Used to set up the template on a self-hosted instance - defaults to 'https://dev.azure.com'
 - Excluded_States: comma-separated list of Work Item states that do not count when looking for an existing ticket with the same title. A ticket in one of these states does not stop a new one being created - defaults to 'Closed,Removed,Done' (covers the Basic, Agile, Scrum and CMMI processes)
 - Title_Misconfiguration_Name: the word used for misconfigurations in the title - defaults to 'Misconfiguration'
@@ -102,6 +103,7 @@ Each ticket description has the severity, the identifying fields, and where the 
 - Every `curl` call gives up after 30 seconds without a connection and after 120 seconds in total, so a hung request fails that finding (counted as failed) instead of blocking the step.
 - A misconfiguration with a very large `Code.Lines` (the code excerpt) can make the description larger than Azure DevOps accepts. The create call then fails with an HTTP error, which is logged as a warning and counted as failed; the step goes on with the next finding. Nothing truncates the description.
 - A scan file that cannot be read as a JSON object fails the step with a warning; nothing is created.
+- A failed create or failed check also prints the request it made (`POST <url>`), its `Content-Type`, and the first 300 characters of the reply on the same warning line (the token is never printed), so an HTTP error such as a 404 from a wrong URL can be diagnosed from the log.
 - Each step prints the totals: `Created: <n>, duplicates: <n>, failed: <n>`.
 
 ## Security notes:
@@ -122,7 +124,7 @@ Each ticket description has the severity, the identifying fields, and where the 
     json_file: 'iac.json'
     issue_type: 'Issue'
     organization: 'ORGANIZATION NAME'
-    project_name: 'PROJECT NAME'
+    project_name: 'PROJECT NAME'   # not "project"
 ```
 - Make sure the secret variable AZURE_API_CREDENTIALS is defined for the pipeline.
 
